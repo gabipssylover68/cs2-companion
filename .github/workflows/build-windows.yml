@@ -1,0 +1,75 @@
+name: Build Windows app
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.7.3'
+          arch: 'win64_msvc2019_64'
+          cache: true
+
+      - name: Download full catalogue data (ByMykel/CSGO-API)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dump | Out-Null
+          $base = "https://raw.githubusercontent.com/ByMykel/CSGO-API/main/public/api/en"
+          foreach ($f in "skins.json","stickers.json","agents.json") {
+            Invoke-WebRequest "$base/$f" -OutFile "dump/$f" -ErrorAction Stop
+          }
+
+      - name: Build catalogue database + images
+        run: python tools/build_db.py --import-dir dump --images --skip-sticker-images
+
+      - name: Verify catalogue is complete (fails loudly)
+        run: python tests/verify_catalog.py data/catalog.db
+
+      - name: Compile
+        shell: pwsh
+        run: |
+          cmake -S . -B build -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
+          cmake --build build --config Release -j 4
+
+      - name: Unit tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package (portable folder with all runtime DLLs)
+        shell: pwsh
+        run: |
+          $d = "dist/CS2-Companion"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item build/app/Release/cs2-companion.exe $d
+          Copy-Item data/catalog.db $d
+          Copy-Item data/images $d/images -Recurse
+          Copy-Item LICENSE, README.md $d
+          & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --no-translations --compiler-runtime "$d/cs2-companion.exe"
+          if (-not (Test-Path "$d/sqldrivers/qsqlite.dll")) { throw "SQLite driver missing from package" }
+
+      - name: Smoke test the packaged exe (headless)
+        shell: pwsh
+        run: |
+          $p = Start-Process "dist/CS2-Companion/cs2-companion.exe" -ArgumentList "--self-test","selftest.txt" -Wait -PassThru
+          Get-Content selftest.txt
+          if ($p.ExitCode -ne 0) { throw "self-test failed" }
+
+      - name: Build installer + portable zip
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer/setup.iss
+          Compress-Archive -Path dist/CS2-Companion -DestinationPath dist-out/CS2-Companion-Portable-win64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CS2-Companion-Windows
+          path: dist-out/*
