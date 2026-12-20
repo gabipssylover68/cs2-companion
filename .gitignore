@@ -1,0 +1,4 @@
+build/
+data/catalog.db
+data/images/
+*.user
